@@ -154,6 +154,12 @@ class BridgeStatsApiTests(unittest.TestCase):
         self.assertEqual(partial.status_code, 200, partial.text)
         self.assertEqual(partial.json()["total"], 0)
 
+    def test_club_lookup_by_name_any_word_any_case(self) -> None:
+        for names, expected in (("lauderdale", 1), ("Fort Nowhere", 1), ("Paris", 0), ("St. (x", 0)):
+            found = self.client.get("/acbl-stats/clubs/lookup", params={"names": names})
+            self.assertEqual(found.status_code, 200, found.text)
+            self.assertEqual(found.json()["total"], expected, names)
+
     def test_favorites_list_returns_unexpanded_sql(self) -> None:
         listed = self.client.get("/acbl-stats/favorites", params={"id": "Declarer_Leaderboard"})
         self.assertEqual(listed.status_code, 200, listed.text)

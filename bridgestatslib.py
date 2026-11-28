@@ -1322,11 +1322,12 @@ def club_lookup(
 ) -> Dict[str, Any]:
     df = load_club_df().with_columns(pl.col("id").cast(pl.Utf8))
     clubs_regex = "|".join((clubs or "").replace(",", " ").split())
-    names_regex = "|".join((names or "").split())
+    # Any word matches, case-insensitively; words are literal text, not regex.
+    names_regex = "|".join(re.escape(word) for word in (names or "").split())
     if clubs_regex:
         df = df.filter(pl.col("id").str.contains(clubs_regex))
     if names_regex and "name" in df.columns:
-        df = df.filter(pl.col("name").str.contains(names_regex, ignore_case=True))
+        df = df.filter(pl.col("name").str.contains("(?i)" + names_regex))
     limit = max(1, min(limit, MAX_LOOKUP_ROWS))
     return {"total": df.height, **frame_to_table(df, limit=limit)}
 

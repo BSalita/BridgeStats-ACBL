@@ -206,6 +206,14 @@ SOURCE_FILES: Dict[str, Tuple[str, Tuple[str, ...], Tuple[str, ...]]] = {
     "clubs": ("acbl_club_clubs_cleaned.parquet", ("id", "name"), ()),
 }
 
+# ACBL member records: only these columns leave the service (lookup and SQL). Postal code, dues,
+# paid-through and membership dates, middle initial, title and the masterpoint split stay inside.
+PUBLIC_PLAYER_COLUMNS = (
+    "acbl_number", "first_name", "last_name", "city", "state", "club",
+    "rank_description", "is_life_master",
+)
+RECENT_BOARD_RESULTS = r"e:/bridge/data/acbl/recent/board_results.parquet"
+
 BOARD_RESULT_SOURCES = ("club_board_results", "tournament_board_results")
 HAND_RECORD_SOURCES = ("club_hand_records", "tournament_hand_records")
 SQL_VIEW_NAMES = frozenset(SOURCE_FILES) | {CON_REGISTER_NAME}
@@ -1078,12 +1086,15 @@ def dataset_info() -> Dict[str, Any]:
                 filename, required_columns=source_probe_columns(required, optional)
             )
             schema = pl.read_parquet_schema(str(path))
+            columns = list(schema.keys())
+            if source == "player_info":
+                columns = [c for c in columns if c in PUBLIC_PLAYER_COLUMNS]
             sources[source] = {
                 "available": True,
                 "filename": filename,
                 "path": str(path),
-                "columns": list(schema.keys()),
-                "column_count": len(schema),
+                "columns": columns,
+                "column_count": len(columns),
             }
         except FileNotFoundError as exc:
             sources[source] = {
@@ -1121,6 +1132,8 @@ def schema_columns(
     path = resolve_source_path(source)
     schema = pl.read_parquet_schema(str(path))
     items = [{"name": name, "dtype": str(dtype)} for name, dtype in schema.items()]
+    if source == "player_info":
+        items = [item for item in items if item["name"] in PUBLIC_PLAYER_COLUMNS]
     if pattern:
         regex = re.compile(pattern, re.IGNORECASE)
         items = [item for item in items if regex.search(item["name"])]
@@ -1151,10 +1164,13 @@ def run_sql(
     escaped = str(path).replace("'", "''")
 
     def _setup(con) -> None:
-        con.execute(f"CREATE VIEW {source} AS SELECT * FROM read_parquet('{escaped}')")
+        select = (
+            ", ".join(f'"{c}"' for c in PUBLIC_PLAYER_COLUMNS) if source == "player_info" else "*"
+        )
+        con.execute(f"CREATE VIEW {source} AS SELECT {select} FROM read_parquet('{escaped}')")
         if source != CON_REGISTER_NAME:
             con.execute(f"CREATE VIEW {CON_REGISTER_NAME} AS SELECT * FROM {source}")
-        recent = pathlib.Path(r"e:/bridge/data/acbl/recent/board_results.parquet")
+        recent = pathlib.Path(RECENT_BOARD_RESULTS)
         if recent.is_file():
             recent_sql = str(recent).replace("'", "''")
             con.execute(
@@ -1162,8 +1178,11 @@ def run_sql(
                 f"SELECT * FROM read_parquet('{recent_sql}')"
             )
 
+    allowed = [str(path)]
+    if pathlib.Path(RECENT_BOARD_RESULTS).is_file():
+        allowed.append(str(pathlib.Path(RECENT_BOARD_RESULTS)))
     result, truncated = api_common.truncate_frame(
-        api_common.run_duckdb_sql(sql, _setup), limit
+        api_common.run_duckdb_sql(sql, _setup, allowed_paths=allowed), limit
     )
     table = frame_to_table(result)
     table.update({"sql": sql, "source": source, "truncated": truncated})
@@ -1304,9 +1323,7 @@ def player_lookup(
         df = df.filter(pl.col("club").str.contains(clubs_regex))
     df = filter_players_by_number(df, numbers, "acbl_number")
     df = filter_players_by_name(df, names)
-    drop_mp = [col for col in df.columns if col.startswith("mp_")]
-    if drop_mp:
-        df = df.drop(drop_mp)
+    df = df.select([col for col in PUBLIC_PLAYER_COLUMNS if col in df.columns])
     limit = max(1, min(limit, MAX_LOOKUP_ROWS))
     total = df.height
     return {

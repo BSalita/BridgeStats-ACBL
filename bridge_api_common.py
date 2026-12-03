@@ -99,12 +99,34 @@ def prepare_sql(
     )
 
 
-def run_duckdb_sql(sql: str, setup: Callable[[Any], None]) -> Any:
+def lock_down_duckdb(con: Any, allowed_paths: Sequence[str] = ()) -> None:
+    """After setup and before a caller's SQL: no file, URL or extension beyond allowed_paths.
+
+    Table functions (read_text, read_csv, glob, read_parquet('...')) are not statements, so the
+    SQL_FORBIDDEN guard does not stop them; with external access off DuckDB refuses them, while
+    the views setup made over allowed_paths keep reading. lock_configuration stops SQL from
+    turning it back on.
+    """
+    paths = [str(p) for p in allowed_paths if p]
+    if paths:
+        listed = ", ".join("'" + p.replace("'", "''") + "'" for p in paths)
+        con.execute(f"SET allowed_paths = [{listed}]")
+    con.execute("SET autoinstall_known_extensions = false")
+    con.execute("SET autoload_known_extensions = false")
+    con.execute("SET enable_external_access = false")
+    con.execute("SET lock_configuration = true")
+
+
+def run_duckdb_sql(
+    sql: str, setup: Callable[[Any], None], allowed_paths: Sequence[str] = ()
+) -> Any:
+    """Run caller SQL after setup; the connection may read only allowed_paths (see lock_down_duckdb)."""
     import duckdb
 
     con = duckdb.connect(config={"threads": DUCKDB_THREADS})
     try:
         setup(con)
+        lock_down_duckdb(con, allowed_paths)
         return con.sql(sql).pl()
     finally:
         con.close()

@@ -27,6 +27,8 @@ DEFAULT_SQL_ROW_LIMIT = api_common.DEFAULT_SQL_ROW_LIMIT
 MAX_SQL_ROW_LIMIT = api_common.MAX_SQL_ROW_LIMIT
 MAX_TABLE_ROWS = 500
 MAX_LOOKUP_ROWS = 2000
+# Audit 2026-12-03 S4: an unfiltered board-results call collected all 74 million club boards.
+MAX_BOARD_RESULT_ROWS = 1_500_000   # the largest club has 1.15 million boards
 MAX_CHART_BINS = 100
 CON_REGISTER_NAME = "self"
 FUZZY_NAME_THRESHOLD = 0.72
@@ -725,7 +727,14 @@ def load_board_results(
         schema, BOARD_RESULT_COLUMNS, BOARD_RESULT_OPTIONAL_COLUMNS
     )
     lf = pl.scan_parquet(path).select(columns)
-    lf = apply_filters(lf, list(clubs), list(players), [], start_date, end_date)
+    # pairs go into the scan too when its columns are there (apply_filters skips them otherwise)
+    lf = apply_filters(lf, list(clubs), list(players), list(pairs), start_date, end_date)
+    selected_count = lf.select(pl.len()).collect().item()
+    if selected_count > MAX_BOARD_RESULT_ROWS:
+        raise ValueError(
+            f"Selected {selected_count:,} boards exceeds the {MAX_BOARD_RESULT_ROWS:,} row limit. "
+            "Restrict by club, player, pair, or a shorter date range."
+        )
     df = lf.collect()
     df = normalize_board_results(df)
     if pairs:

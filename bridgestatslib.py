@@ -471,7 +471,7 @@ def apply_regex_filter(hand_records_df, brs_regex, sample_size=100000):
     if brs_regex:
         df = df.filter(pl.col("PBN").str.contains(brs_regex))
     if df.height > sample_size:
-        df = df.sample(n=sample_size)
+        df = df.sample(n=sample_size, seed=0)   # the same sample on every call (audit S3)
     return df
 
 
@@ -1571,10 +1571,8 @@ def hand_records_report(
     df = _hand_records_for_players(
         df, club_or_tournament, clubs, players, pairs, start_date, end_date
     )
-    df = apply_regex_filter(df, brs_regex, sample_size)
-    if "PBN" in df.columns:
-        df = df.unique(subset=["PBN"])
-    unique_hands = df.height
+    # Dates and the regex first, then the (seeded) sample, then one row a deal (audit 2026-12-03 S3:
+    # the sample used to be drawn before the date filter, so a range got a share of the sample).
     if start_date and end_date and "game_date" in df.columns:
         start_date_obj = datetime.datetime.strptime(start_date, "%Y-%m-%d").date()
         end_date_obj = datetime.datetime.strptime(end_date, "%Y-%m-%d").date()
@@ -1582,6 +1580,13 @@ def hand_records_report(
             (pl.col("game_date").cast(pl.Date) >= start_date_obj)
             & (pl.col("game_date").cast(pl.Date) <= end_date_obj)
         )
+    if brs_regex:
+        df = df.filter(pl.col("PBN").str.contains(brs_regex))
+    matched_count = df.height
+    df = apply_regex_filter(df, "", sample_size)
+    if "PBN" in df.columns:
+        df = df.unique(subset=["PBN"], maintain_order=True)
+    unique_hands = df.height
     df = df.select([col for col in df.columns if not col.startswith("__")])
     float_cols = [col for col in df.columns if df[col].dtype in (pl.Float32, pl.Float64)]
     if float_cols:
@@ -1599,6 +1604,7 @@ def hand_records_report(
     return {
         "source": source,
         "row_count": source_count,
+        "matched_count": matched_count,
         "unique_hands": unique_hands,
         "selected_count": df.height,
         "sample_size": sample_size,

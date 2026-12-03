@@ -1169,14 +1169,24 @@ def run_sql(
     )
     path = resolve_source_path(source)
     escaped = str(path).replace("'", "''")
+    if public and source == "player_info":
+        # Public: the seven columns are read into memory and the file is NOT in allowed_paths, so no table
+        # function can reach the other columns (audit re-test 2026-12-03: read_parquet on the path did).
+        frame = pl.read_parquet(path, columns=list(PUBLIC_PLAYER_COLUMNS))
+
+        def _setup_public(con) -> None:
+            con.register(source, frame)
+            con.execute(f"CREATE VIEW {CON_REGISTER_NAME} AS SELECT * FROM {source}")
+
+        result, truncated = api_common.truncate_frame(
+            api_common.run_duckdb_sql(sql, _setup_public, allowed_paths=()), limit
+        )
+        table = frame_to_table(result)
+        table.update({"sql": sql, "source": source, "truncated": truncated})
+        return table
 
     def _setup(con) -> None:
-        select = (
-            ", ".join(f'"{c}"' for c in PUBLIC_PLAYER_COLUMNS)
-            if public and source == "player_info"
-            else "*"
-        )
-        con.execute(f"CREATE VIEW {source} AS SELECT {select} FROM read_parquet('{escaped}')")
+        con.execute(f"CREATE VIEW {source} AS SELECT * FROM read_parquet('{escaped}')")
         if source != CON_REGISTER_NAME:
             con.execute(f"CREATE VIEW {CON_REGISTER_NAME} AS SELECT * FROM {source}")
         recent = pathlib.Path(RECENT_BOARD_RESULTS)

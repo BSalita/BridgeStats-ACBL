@@ -23,6 +23,7 @@ class SqlRequest(BaseModel):
     source: str = "club_board_results"
     limit: int = 500
     meta: Optional[Dict[str, Any]] = None
+    public: bool = False        # true: player_info has only the public columns (audit S5)
 
 
 class FavoriteRunRequest(BaseModel):
@@ -104,13 +105,16 @@ def schema(
     source: str,
     pattern: Optional[str] = Query(None),
     limit: int = Query(200, ge=1, le=5000),
+    public: bool = Query(False, description="true: player_info lists only the public columns"),
 ) -> dict:
-    return _run(service.schema_columns, source, pattern=pattern, limit=limit)
+    return _run(service.schema_columns, source, pattern=pattern, limit=limit, public=public)
 
 
 @app.post("/acbl-stats/sql")
 def sql(request: SqlRequest) -> dict:
-    return _run(service.run_sql, request.sql, request.source, request.limit, meta=request.meta)
+    return _run(
+        service.run_sql, request.sql, request.source, request.limit, meta=request.meta, public=request.public
+    )
 
 
 @app.get("/acbl-stats/favorites")
@@ -165,6 +169,7 @@ def players_lookup(
     numbers: Optional[str] = Query(None),
     names: Optional[str] = Query(None),
     limit: int = Query(500, ge=1, le=2000),
+    public: bool = Query(False, description="true: only number, name, city, state, club, rank"),
 ) -> dict:
     return _run(
         service.player_lookup,
@@ -172,6 +177,7 @@ def players_lookup(
         numbers=numbers,
         names=names,
         limit=limit,
+        public=public,
     )
 
 

@@ -208,11 +208,10 @@ SOURCE_FILES: Dict[str, Tuple[str, Tuple[str, ...], Tuple[str, ...]]] = {
     "clubs": ("acbl_club_clubs_cleaned.parquet", ("id", "name"), ()),
 }
 
-# ACBL member records: only these columns leave the service (lookup and SQL). Postal code, dues,
-# paid-through and membership dates, middle initial, title and the masterpoint split stay inside.
+# ACBL member records for a public caller (user's decision 2026-12-03, audit S5): number, name, city,
+# state, club, rank. The public MCP server asks with public=true; other callers get the full row.
 PUBLIC_PLAYER_COLUMNS = (
-    "acbl_number", "first_name", "last_name", "city", "state", "club",
-    "rank_description", "is_life_master",
+    "acbl_number", "first_name", "last_name", "city", "state", "club", "rank_description",
 )
 RECENT_BOARD_RESULTS = r"e:/bridge/data/acbl/recent/board_results.parquet"
 
@@ -1096,8 +1095,6 @@ def dataset_info() -> Dict[str, Any]:
             )
             schema = pl.read_parquet_schema(str(path))
             columns = list(schema.keys())
-            if source == "player_info":
-                columns = [c for c in columns if c in PUBLIC_PLAYER_COLUMNS]
             sources[source] = {
                 "available": True,
                 "filename": filename,
@@ -1136,12 +1133,12 @@ def _recent_board_results_info() -> Dict[str, Any]:
 
 
 def schema_columns(
-    source: str, pattern: Optional[str] = None, limit: int = 200
+    source: str, pattern: Optional[str] = None, limit: int = 200, public: bool = False
 ) -> Dict[str, Any]:
     path = resolve_source_path(source)
     schema = pl.read_parquet_schema(str(path))
     items = [{"name": name, "dtype": str(dtype)} for name, dtype in schema.items()]
-    if source == "player_info":
+    if public and source == "player_info":
         items = [item for item in items if item["name"] in PUBLIC_PLAYER_COLUMNS]
     if pattern:
         regex = re.compile(pattern, re.IGNORECASE)
@@ -1161,6 +1158,7 @@ def run_sql(
     source: str,
     limit: int = DEFAULT_SQL_ROW_LIMIT,
     meta: Optional[Dict[str, Any]] = None,
+    public: bool = False,
 ) -> Dict[str, Any]:
     if source not in SOURCE_FILES:
         raise ValueError(
@@ -1174,7 +1172,9 @@ def run_sql(
 
     def _setup(con) -> None:
         select = (
-            ", ".join(f'"{c}"' for c in PUBLIC_PLAYER_COLUMNS) if source == "player_info" else "*"
+            ", ".join(f'"{c}"' for c in PUBLIC_PLAYER_COLUMNS)
+            if public and source == "player_info"
+            else "*"
         )
         con.execute(f"CREATE VIEW {source} AS SELECT {select} FROM read_parquet('{escaped}')")
         if source != CON_REGISTER_NAME:
@@ -1319,6 +1319,7 @@ def player_lookup(
     numbers: Optional[str] = None,
     names: Optional[str] = None,
     limit: int = 500,
+    public: bool = False,
 ) -> Dict[str, Any]:
     df = load_player_info_df()
     casts = [pl.col("acbl_number").cast(pl.Utf8)]
@@ -1332,7 +1333,12 @@ def player_lookup(
         df = df.filter(pl.col("club").str.contains(clubs_regex))
     df = filter_players_by_number(df, numbers, "acbl_number")
     df = filter_players_by_name(df, names)
-    df = df.select([col for col in PUBLIC_PLAYER_COLUMNS if col in df.columns])
+    if public:
+        df = df.select([col for col in PUBLIC_PLAYER_COLUMNS if col in df.columns])
+    else:
+        drop_mp = [col for col in df.columns if col.startswith("mp_")]
+        if drop_mp:
+            df = df.drop(drop_mp)
     limit = max(1, min(limit, MAX_LOOKUP_ROWS))
     total = df.height
     return {

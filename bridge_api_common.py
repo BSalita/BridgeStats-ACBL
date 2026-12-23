@@ -25,6 +25,10 @@ SQL_MEMORY_LIMIT_ENV = "STATS_SQL_MEMORY_LIMIT"
 DEFAULT_SQL_MEMORY_LIMIT = "8GB"
 LARGE_SQL_MEMORY_LIMIT_ENV = "STATS_SQL_LARGE_MEMORY_LIMIT"
 DEFAULT_LARGE_SQL_MEMORY_LIMIT = "16GB"     # for one query at a time, see _run_large
+# Both defaults shrink in a small container: together they stay below its memory. Shares of DuckDB's own
+# limit, which is 80% of the container's memory.
+SQL_MEMORY_SHARE = 0.4
+LARGE_SQL_MEMORY_SHARE = 0.78
 WIDE_RESULT_COLUMNS = 1000      # a wider result that must be sorted, joined or ranked goes there at once
 SQL_TIMEOUT_ENV = "STATS_SQL_TIMEOUT_S"
 DEFAULT_SQL_TIMEOUT_S = 240     # the clients give up after 300
@@ -68,12 +72,25 @@ def clamp_sql_limit(
 
 
 def assert_readonly_sql(sql: str) -> None:
-    """Exactly one SELECT (FROM, WITH, VALUES, DESCRIBE and SHOW count as one), by DuckDB's own parser."""
+    """Exactly one SELECT (FROM, WITH, VALUES, PIVOT, DESCRIBE, SHOW and EXPLAIN SELECT count as one), by DuckDB's parser."""
     import duckdb
 
-    statements = duckdb.extract_statements(sql)
-    if len(statements) != 1 or statements[0].type != duckdb.StatementType.SELECT:
-        raise ValueError("Only one SELECT statement is allowed")
+    kinds = [statement.type for statement in duckdb.extract_statements(sql)]
+    if kinds == [duckdb.StatementType.SELECT]:
+        return
+    if kinds == [duckdb.StatementType.MULTI]:
+        # A PIVOT without IN (...): DuckDB lists the values in a step of its own first. COPY (PIVOT ...) TO
+        # and CREATE TABLE ... AS PIVOT are of this type too, but only a query is also a subquery.
+        try:
+            inner = duckdb.extract_statements("SELECT EXISTS (\n" + sql.strip().rstrip(";") + "\n)")
+        except duckdb.ParserException:
+            inner = []
+        if [statement.type for statement in inner] == [duckdb.StatementType.MULTI]:
+            return
+    explained = re.match(r"\s*EXPLAIN(?:\s+ANALYZE)?\b", sql, flags=re.IGNORECASE)
+    if kinds == [duckdb.StatementType.EXPLAIN] and explained:
+        return assert_readonly_sql(sql[explained.end():])
+    raise ValueError("Only one SELECT statement is allowed")
 
 
 def qualify_from_clause(
@@ -145,11 +162,13 @@ def _connect(large: bool = False) -> Any:
     """A new in-memory database with the thread, memory and disk limits; not locked down yet."""
     import duckdb
 
-    if large:
-        threads, memory = 1, os.environ.get(LARGE_SQL_MEMORY_LIMIT_ENV) or DEFAULT_LARGE_SQL_MEMORY_LIMIT
-    else:
-        threads, memory = DUCKDB_THREADS, os.environ.get(SQL_MEMORY_LIMIT_ENV) or DEFAULT_SQL_MEMORY_LIMIT
-    con = duckdb.connect(config={"threads": threads})
+    con = duckdb.connect(config={"threads": 1 if large else DUCKDB_THREADS})
+    memory = os.environ.get(LARGE_SQL_MEMORY_LIMIT_ENV if large else SQL_MEMORY_LIMIT_ENV)
+    if not memory:
+        memory = "{}B".format(con.execute(
+            "SELECT least(parse_formatted_bytes(?), parse_formatted_bytes(current_setting('memory_limit')) * ?)::BIGINT",
+            [DEFAULT_LARGE_SQL_MEMORY_LIMIT, LARGE_SQL_MEMORY_SHARE] if large else [DEFAULT_SQL_MEMORY_LIMIT, SQL_MEMORY_SHARE],
+        ).fetchone()[0])
     con.execute(f"SET memory_limit = {_sql_literal(memory)}")
     con.execute(f"SET max_temp_directory_size = {_sql_literal(MAX_SQL_SPILL)}")
     return con

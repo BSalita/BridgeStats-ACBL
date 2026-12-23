@@ -34,7 +34,7 @@ class BridgeApiCommonTests(unittest.TestCase):
     def test_only_one_select_is_accepted(self) -> None:
         for sql in ("SELECT a FROM self; SELECT 1", "SELECT a FROM self; CREATE TABLE z AS SELECT 1", "COPY self TO 'x'",
                     "SET threads = 1", "PRAGMA database_size", "CALL range(3)", "ATTACH 'x.db'", "INSTALL httpfs", "LOAD httpfs",
-                    "EXPORT DATABASE 'x'", "CREATE TABLE z AS SELECT 1", "EXPLAIN SELECT a FROM self"):
+                    "EXPORT DATABASE 'x'", "CREATE TABLE z AS SELECT 1", "EXPLAIN COPY self TO 'x'"):
             with self.subTest(sql=sql), self.assertRaises(ValueError):
                 api_common.prepare_sql(sql, "club_board_results")
         # Words the old list refused inside harmless queries, a comment, a closing semicolon, a tail for FROM self.
@@ -42,6 +42,28 @@ class BridgeApiCommonTests(unittest.TestCase):
                     "WHERE a > 1 ORDER BY a", "WITH t AS (SELECT a FROM self) SELECT * FROM t"):
             with self.subTest(sql=sql):
                 api_common.prepare_sql(sql, "club_board_results")
+
+    def test_pivot_without_a_value_list_is_one_select(self) -> None:
+        frame = pl.DataFrame({"Vul": ["N", "E", "N", "E"], "Contract": ["3N", "3N", "4S", "4S"], "Pct": [0.5, 0.4, 0.6, 0.7]})
+        pivot = "PIVOT a ON Vul USING avg(Pct) GROUP BY Contract"
+        for sql in (
+            f"WITH a AS (SELECT * FROM self) {pivot} ORDER BY Contract",
+            f"WITH a AS (SELECT * FROM self) {pivot} ORDER BY Contract;",
+            f"WITH a AS (SELECT * FROM self) SELECT * FROM ({pivot}) ORDER BY Contract -- by contract",
+        ):
+            with self.subTest(sql=sql):
+                qualified, limit = api_common.prepare_sql(sql, "boards")
+                out = api_common.run_duckdb_sql(qualified, lambda con: con.register("self", frame), limit=limit)
+                self.assertEqual((out.columns, out.rows()), (["Contract", "E", "N"], [("3N", 0.4, 0.5), ("4S", 0.7, 0.6)]))
+        pivot = "PIVOT self ON Vul USING avg(Pct) GROUP BY Contract"
+        for sql in (
+            f"COPY ({pivot}) TO 'x.parquet'", f"CREATE TABLE t AS {pivot}", f"INSERT INTO self {pivot}", f"PREPARE p AS {pivot}",
+            f"DELETE FROM self WHERE Vul IN (SELECT Contract FROM ({pivot}))", f"EXPLAIN ANALYZE {pivot}",
+            f"SET VARIABLE x = (SELECT count(*) FROM ({pivot}))", f"WITH x AS ({pivot}) INSERT INTO self SELECT * FROM x",
+            f"{pivot}; {pivot}", f"SET threads = 1; {pivot}", f"{pivot}; SELECT 1", f"SELECT 1; {pivot}",
+        ):
+            with self.subTest(sql=sql), self.assertRaisesRegex(ValueError, "Only one SELECT"):
+                api_common.prepare_sql(sql, "boards")
 
     def test_result_is_cut_inside_duckdb(self) -> None:
         """The first rows and the names are those of the full result; the rest is never built."""
@@ -265,6 +287,38 @@ class KeptDatabaseTests(unittest.TestCase):
                 self.assertEqual(api_common._read_plan(con, sql, tables, kept.side_effects), (False, None, False))
         con.close()
 
+    def test_pivot_without_a_value_list_reads_and_changes_nothing_else(self) -> None:
+        rows = self.run_kept("SELECT * FROM (PIVOT self ON k USING sum(a) GROUP BY Call) ORDER BY ALL").rows()
+        self.assertEqual(rows, [("1S", 0, 3), ("P", 2, None), ("SET", None, 1)])
+        self.assertEqual(self.run_kept("SELECT COUNT(*) AS n FROM self")["n"][0], 4)
+        before, secret, own = self.own.read_bytes(), self.secret.as_posix(), self.own.as_posix()
+        for sql in (
+            f"PIVOT (SELECT content AS c, 1 AS n FROM read_text('{secret}')) ON c USING sum(n)",
+            f"PIVOT (SELECT * FROM read_parquet('{self.other.as_posix()}')) ON b USING sum(b)",
+            "WITH x AS (INSERT INTO self (a) VALUES (9) RETURNING *) PIVOT x ON k USING sum(a)",
+            "WITH x AS (DELETE FROM self RETURNING *) PIVOT x ON k USING sum(a)",
+            "WITH x AS (DELETE FROM self RETURNING *) SELECT * FROM x",
+            f"COPY (PIVOT self ON k USING sum(a)) TO '{own}' (USE_TMP_FILE false)",
+        ):
+            for run in (self.run_kept, self.run_own):
+                with self.subTest(sql=sql, run=run.__name__), self.assertRaises((duckdb.Error, ValueError)):
+                    run(sql)
+        self.assertEqual(self.own.read_bytes(), before)
+
+    def test_explain_is_allowed_for_a_select_only(self) -> None:
+        for sql in ("EXPLAIN SELECT COUNT(*) FROM self", "explain analyze SELECT COUNT(*) FROM self;"):
+            for run in (self.run_kept, self.run_own):
+                with self.subTest(sql=sql, run=run.__name__):
+                    self.assertEqual(run(sql).columns, ["explain_key", "explain_value"])
+        own = self.own.as_posix()
+        for sql in (
+            f"EXPLAIN COPY self TO '{own}'", f"EXPLAIN ANALYZE COPY (SELECT 1) TO '{own}'", "EXPLAIN ANALYZE DELETE FROM self",
+            "EXPLAIN ANALYZE CREATE TABLE t AS SELECT 1", "EXPLAIN SELECT 1; SELECT 2", "EXPLAIN ANALYZE PIVOT self ON k USING sum(a)",
+        ):
+            for run in (self.run_kept, self.run_own):
+                with self.subTest(sql=sql, run=run.__name__), self.assertRaises((duckdb.Error, ValueError)):
+                    run(sql)
+
     def test_requests_do_not_see_each_other(self) -> None:
         started, release, seen = threading.Event(), threading.Event(), {}
 
@@ -328,6 +382,30 @@ class KeptDatabaseTests(unittest.TestCase):
                     large.reset_mock()
                     self.assertTrue(self.run_kept(sql).equals(self.run_own(sql)))
                     self.assertEqual(large.call_count, alone)
+
+    def test_memory_limits_fit_the_container(self) -> None:
+        real = duckdb.connect
+
+        def limits(own_default: str) -> list:
+            def connect(*args, **kwargs):
+                con = real(*args, **kwargs)
+                con.execute(f"SET memory_limit = '{own_default}'")
+                return con
+
+            found = []
+            with patch.object(duckdb, "connect", connect):
+                for large in (False, True):
+                    con = api_common._connect(large=large)
+                    found.append(con.execute("SELECT parse_formatted_bytes(current_setting('memory_limit'))").fetchone()[0] / 1e9)
+                    con.close()
+            return found
+
+        for container, expected in ((24, (8.0, 16.0)), (16, (5.5, 10.7)), (512, (8.0, 16.0))):   # GiB, GB
+            with self.subTest(container=container):
+                usual, large = limits(f"{container * 0.8:.1f} GiB")
+                self.assertAlmostEqual(usual, expected[0], delta=0.15)
+                self.assertAlmostEqual(large, expected[1], delta=0.15)
+                self.assertLess(usual + large, container * 1.0737)
 
     def test_large_queries_run_one_at_a_time_within_the_time_limit(self) -> None:
         self.write(4000)

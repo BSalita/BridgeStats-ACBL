@@ -311,7 +311,7 @@ def resolve_data_file(*names, required_columns=()):
                 tried.append(str(path))
                 continue
             if required_columns:
-                schema = pl.read_parquet_schema(str(path))
+                schema = api_common.parquet_names(path)
                 missing = [col for col in required_columns if col not in schema]
                 if missing:
                     tried.append(f"{path} (missing columns: {', '.join(missing)})")
@@ -677,7 +677,7 @@ def execute_sql_on_frame(
             con.register(source, df)
 
     result, truncated = api_common.truncate_frame(
-        api_common.run_duckdb_sql(sql, _setup), limit
+        api_common.run_duckdb_sql(sql, _setup, limit=limit), limit
     )
     table = frame_to_table(result)
     table.update({"sql": sql, "source": source, "truncated": truncated})
@@ -1093,8 +1093,7 @@ def dataset_info() -> Dict[str, Any]:
             path = resolve_data_file(
                 filename, required_columns=source_probe_columns(required, optional)
             )
-            schema = pl.read_parquet_schema(str(path))
-            columns = list(schema.keys())
+            columns = list(api_common.parquet_names(path))
             sources[source] = {
                 "available": True,
                 "filename": filename,
@@ -1168,10 +1167,10 @@ def run_sql(
         expand_sql(sql, meta), source, limit, other_tables=("club_recent_board_results",)
     )
     path = resolve_source_path(source)
-    escaped = str(path).replace("'", "''")
     if public and source == "player_info":
         # Public: the seven columns are read into memory and the file is NOT in allowed_paths, so no table
         # function can reach the other columns (audit re-test 2026-12-03: read_parquet on the path did).
+        # Always a database of its own, never the kept one.
         frame = pl.read_parquet(path, columns=list(PUBLIC_PLAYER_COLUMNS))
 
         def _setup_public(con) -> None:
@@ -1179,29 +1178,26 @@ def run_sql(
             con.execute(f"CREATE VIEW {CON_REGISTER_NAME} AS SELECT * FROM {source}")
 
         result, truncated = api_common.truncate_frame(
-            api_common.run_duckdb_sql(sql, _setup_public, allowed_paths=()), limit
+            api_common.run_duckdb_sql(sql, _setup_public, allowed_paths=(), limit=limit), limit
         )
         table = frame_to_table(result)
         table.update({"sql": sql, "source": source, "truncated": truncated})
         return table
 
-    def _setup(con) -> None:
-        con.execute(f"CREATE VIEW {source} AS SELECT * FROM read_parquet('{escaped}')")
-        if source != CON_REGISTER_NAME:
-            con.execute(f"CREATE VIEW {CON_REGISTER_NAME} AS SELECT * FROM {source}")
-        recent = pathlib.Path(RECENT_BOARD_RESULTS)
-        if recent.is_file():
-            recent_sql = str(recent).replace("'", "''")
-            con.execute(
-                "CREATE VIEW club_recent_board_results AS "
-                f"SELECT * FROM read_parquet('{recent_sql}')"
-            )
+    views = {source: path, CON_REGISTER_NAME: path}
+    recent = pathlib.Path(RECENT_BOARD_RESULTS)
+    if recent.is_file():
+        views["club_recent_board_results"] = recent
 
-    allowed = [str(path)]
-    if pathlib.Path(RECENT_BOARD_RESULTS).is_file():
-        allowed.append(str(pathlib.Path(RECENT_BOARD_RESULTS)))
+    def _setup(con, create, words) -> None:
+        for name, file in views.items():
+            con.execute(f"{create} {name} AS SELECT * FROM {api_common.parquet_source(file, words)}")
+
     result, truncated = api_common.truncate_frame(
-        api_common.run_duckdb_sql(sql, _setup, allowed_paths=allowed), limit
+        api_common.run_kept_duckdb_sql(
+            sql, _setup, allowed_paths=[str(p) for p in dict.fromkeys(views.values())], tables=views, limit=limit
+        ),
+        limit,
     )
     table = frame_to_table(result)
     table.update({"sql": sql, "source": source, "truncated": truncated})

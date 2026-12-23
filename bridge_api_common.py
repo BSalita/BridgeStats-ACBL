@@ -6,20 +6,26 @@ stats images clone only this repo (see test_imports).
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import re
+import threading
+from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set
 
 DATA_ROOT_ENV = "DATA_ROOT"
 CON_REGISTER_NAME = "self"
 DEFAULT_SQL_ROW_LIMIT = 500
 MAX_SQL_ROW_LIMIT = 2000
 DUCKDB_THREADS = 8
-SQL_FORBIDDEN = re.compile(
-    r"\b(COPY|INSTALL|LOAD|ATTACH|EXPORT|PRAGMA|CALL|SET)\b",
-    re.IGNORECASE,
-)
+SQL_MEMORY_LIMIT_ENV = "STATS_SQL_MEMORY_LIMIT"
+DEFAULT_SQL_MEMORY_LIMIT = "8GB"
+SQL_TIMEOUT_ENV = "STATS_SQL_TIMEOUT_S"
+DEFAULT_SQL_TIMEOUT_S = 240     # the clients give up after 300
+MAX_SQL_SPILL = "20GB"
+MAX_KEPT_DATABASES = 3          # a board-results header holds 1.1 to 1.5 GB
 
 
 def resolve_data_root(default: Optional[Path] = None) -> Optional[Path]:
@@ -58,8 +64,12 @@ def clamp_sql_limit(
 
 
 def assert_readonly_sql(sql: str) -> None:
-    if SQL_FORBIDDEN.search(sql):
-        raise ValueError("SQL contains a forbidden statement")
+    """Exactly one SELECT (FROM, WITH, VALUES, DESCRIBE and SHOW count as one), by DuckDB's own parser."""
+    import duckdb
+
+    statements = duckdb.extract_statements(sql)
+    if len(statements) != 1 or statements[0].type != duckdb.StatementType.SELECT:
+        raise ValueError("Only one SELECT statement is allowed")
 
 
 def qualify_from_clause(
@@ -89,47 +99,309 @@ def prepare_sql(
     max_limit: int = MAX_SQL_ROW_LIMIT,
     other_tables: Iterable[str] = (),
 ) -> tuple[str, int]:
+    import duckdb
+
     sql = (sql or "").strip()
     if not sql:
         raise ValueError("sql is required")
-    assert_readonly_sql(sql)
-    return (
-        qualify_from_clause(sql, source, table_name=table_name, other_tables=other_tables),
-        clamp_sql_limit(limit, default=default_limit, maximum=max_limit),
-    )
+    qualified = qualify_from_clause(sql, source, table_name=table_name, other_tables=other_tables)
+    # Refuse here what is no SELECT, also when it no longer parses behind FROM self (COPY self TO 'x').
+    # A plain syntax error is reported when the SQL runs.
+    for text in (qualified, sql):
+        try:
+            assert_readonly_sql(text)
+            break
+        except duckdb.ParserException:
+            continue
+    return qualified, clamp_sql_limit(limit, default=default_limit, maximum=max_limit)
+
+
+def _sql_literal(value: Any) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
 
 
 def lock_down_duckdb(con: Any, allowed_paths: Sequence[str] = ()) -> None:
     """After setup and before a caller's SQL: no file, URL or extension beyond allowed_paths.
 
     Table functions (read_text, read_csv, glob, read_parquet('...')) are not statements, so the
-    SQL_FORBIDDEN guard does not stop them; with external access off DuckDB refuses them, while
+    one-SELECT check does not stop them; with external access off DuckDB refuses them, while
     the views setup made over allowed_paths keep reading. lock_configuration stops SQL from
     turning it back on.
     """
     paths = [str(p) for p in allowed_paths if p]
     if paths:
-        listed = ", ".join("'" + p.replace("'", "''") + "'" for p in paths)
-        con.execute(f"SET allowed_paths = [{listed}]")
+        con.execute(f"SET allowed_paths = [{', '.join(_sql_literal(p) for p in paths)}]")
     con.execute("SET autoinstall_known_extensions = false")
     con.execute("SET autoload_known_extensions = false")
     con.execute("SET enable_external_access = false")
     con.execute("SET lock_configuration = true")
 
 
-def run_duckdb_sql(
-    sql: str, setup: Callable[[Any], None], allowed_paths: Sequence[str] = ()
-) -> Any:
-    """Run caller SQL after setup; the connection may read only allowed_paths (see lock_down_duckdb)."""
+def _connect() -> Any:
+    """A new in-memory database with the thread, memory and disk limits; not locked down yet."""
     import duckdb
 
     con = duckdb.connect(config={"threads": DUCKDB_THREADS})
+    con.execute(f"SET memory_limit = {_sql_literal(os.environ.get(SQL_MEMORY_LIMIT_ENV) or DEFAULT_SQL_MEMORY_LIMIT)}")
+    con.execute(f"SET max_temp_directory_size = {_sql_literal(MAX_SQL_SPILL)}")
+    return con
+
+
+@contextlib.contextmanager
+def _time_limit(con: Any) -> Iterator[None]:
+    """Interrupt con once SQL_TIMEOUT_S have passed. Repeats: an interrupt between two steps is lost."""
+    import duckdb
+
+    seconds = float(os.environ.get(SQL_TIMEOUT_ENV) or DEFAULT_SQL_TIMEOUT_S)
+    done = threading.Event()
+
+    def watch() -> None:
+        if done.wait(seconds):
+            return
+        con.interrupt()
+        while not done.wait(0.25):
+            con.interrupt()
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
     try:
-        setup(con)
-        lock_down_duckdb(con, allowed_paths)
-        return con.sql(sql).pl()
+        yield
+    except duckdb.InterruptException as exc:
+        raise ValueError(
+            f"The query was stopped after {seconds:g} seconds; read fewer rows or columns"
+        ) from exc
+    finally:
+        done.set()
+        watcher.join()      # before the caller closes con
+
+
+def _rows(relation: Any, limit: Optional[int]) -> Any:
+    """Run it, cut to limit + 1 rows inside DuckDB (one more, so truncate_frame can tell)."""
+    return (relation if limit is None else relation.limit(limit + 1)).pl()
+
+
+def run_duckdb_sql(
+    sql: str,
+    setup: Callable[[Any], None],
+    allowed_paths: Sequence[str] = (),
+    limit: Optional[int] = None,
+) -> Any:
+    """Run caller SQL after setup on a database of its own; it may read only allowed_paths."""
+    assert_readonly_sql(sql)
+    con = _connect()
+    try:
+        with _time_limit(con):
+            setup(con)
+            lock_down_duckdb(con, allowed_paths)
+            return _rows(con.sql(sql), limit)
     finally:
         con.close()
+
+
+# --- one kept database per set of files ---------------------------------------------------------------
+#
+# Opening a board-results parquet (about 7,000 columns) takes 10 to 15 seconds, the query itself a few
+# tenths. A kept database reads the header once (DuckDB checks the file time, so a replaced file is
+# noticed). Each request gets a connection of its own with temporary views, which other requests cannot
+# see, over only the columns its SQL names.
+#
+# Requests share the kept database, so it takes only SQL that cannot change or show anything but the
+# request's own views: plain SELECTs over those views, no table function that opens or lists something,
+# no function with a side effect. All other SQL still gets a database of its own (run_duckdb_sql).
+
+_PLAIN_TABLE_FUNCTIONS = {"unnest", "range", "generate_series"}
+_PLAIN_NODES = {"SELECT_NODE", "SET_OPERATION_NODE", "RECURSIVE_CTE_NODE", "CTE_NODE"}
+_PLAIN_SOURCES = {"BASE_TABLE", "SUBQUERY", "JOIN", "EMPTY", "EXPRESSION_LIST", "TABLE_FUNCTION", "PIVOT", "CTE"}
+_HARMLESS_VOLATILE = {"random"}
+
+
+class _KeptDatabase:
+    def __init__(self, allowed_paths: Sequence[str]) -> None:
+        self.con = _connect()
+        # GLOBAL: a plain SET does not reach the cursors.
+        self.con.execute("SET GLOBAL parquet_metadata_cache = true")
+        self.side_effects = {
+            str(name).lower()
+            for (name,) in self.con.execute(
+                "SELECT DISTINCT function_name FROM duckdb_functions() "
+                "WHERE has_side_effects OR stability = 'VOLATILE'"
+            ).fetchall()
+        } - _HARMLESS_VOLATILE
+        lock_down_duckdb(self.con, allowed_paths)
+
+    def close(self) -> None:
+        self.con.close()        # requests still running on a cursor finish; the memory goes with the last
+
+
+_KEPT: "OrderedDict[tuple, _KeptDatabase]" = OrderedDict()
+_KEPT_LOCK = threading.Lock()
+
+
+def _kept_cursor(allowed_paths: Sequence[str]) -> tuple[_KeptDatabase, Any]:
+    """The kept database of these files and a new connection to it (made under the lock, before any close)."""
+    key = tuple(str(p) for p in allowed_paths if p)
+    with _KEPT_LOCK:
+        kept = _KEPT.get(key)
+        if kept is None:
+            kept = _KEPT[key] = _KeptDatabase(key)
+        _KEPT.move_to_end(key)
+        con = kept.con.cursor()
+        old = [_KEPT.popitem(last=False)[1] for _ in range(len(_KEPT) - MAX_KEPT_DATABASES)]
+    for database in old:
+        database.close()
+    return kept, con
+
+
+def _forget(kept: _KeptDatabase) -> None:
+    with _KEPT_LOCK:
+        for key in [k for k, v in _KEPT.items() if v is kept]:
+            del _KEPT[key]
+    kept.close()
+
+
+def close_kept_databases() -> None:
+    with _KEPT_LOCK:
+        old = list(_KEPT.values())
+        _KEPT.clear()
+    for database in old:
+        database.close()
+
+
+def _tree_nodes(tree: Any) -> Iterator[Dict[str, Any]]:
+    stack = [tree]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            yield item
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
+def _read_plan(con: Any, sql: str, tables: Iterable[str], side_effects: Iterable[str]) -> tuple[bool, Optional[Set[str]]]:
+    """(may use the kept database, the words of the SQL in lower case or None when it needs every column).
+
+    From DuckDB's own parse tree. A column is read if its name appears anywhere in the tree, so the
+    words can only be too many. Every column is needed for a star, COLUMNS(...), #1, NATURAL JOIN,
+    PIVOT, and a table named as a value (SELECT self FROM self).
+    """
+    tree = json.loads(con.execute("SELECT json_serialize_sql(?)", [sql]).fetchone()[0])
+    if tree.get("error") or len(tree.get("statements") or []) != 1:
+        return False, None
+    nodes = list(_tree_nodes(tree["statements"]))
+    known = {str(name).lower() for name in tables}
+    known |= {str(n["key"]).lower() for n in nodes if "key" in n and "value" in n}      # WITH names
+    relations: Set[str] = set(known)
+    words: Set[str] = set()
+    single: Set[str] = set()
+    every_column = False
+    for node in nodes:
+        kind = str(node.get("type") or "")
+        cls = str(node.get("class") or "")
+        words.update(v.lower() for v in node.values() if isinstance(v, str))
+        for value in node.values():
+            if isinstance(value, list):
+                words.update(v.lower() for v in value if isinstance(v, str))
+        if cls:
+            name = str(node.get("function_name") or "").lower()
+            if name and (name in side_effects or node.get("schema") or node.get("catalog")):
+                return False, None
+            if cls in ("STAR", "POSITIONAL_REFERENCE"):
+                every_column = True
+            if cls == "COLUMN_REF" and len(node.get("column_names") or []) == 1:
+                single.add(str(node["column_names"][0]).lower())
+        elif kind.endswith("_NODE"):
+            if kind not in _PLAIN_NODES:
+                return False, None
+        elif "query_location" in node:                                                  # a FROM item
+            if kind not in _PLAIN_SOURCES:
+                return False, None
+            relations.add(str(node.get("alias") or "").lower())
+            if kind == "BASE_TABLE" and (
+                str(node.get("table_name") or "").lower() not in known
+                or node.get("schema_name") or node.get("catalog_name")
+            ):
+                return False, None
+            if kind == "TABLE_FUNCTION":
+                function = str((node.get("function") or {}).get("function_name") or "").lower()
+                if function not in _PLAIN_TABLE_FUNCTIONS:
+                    return False, None
+            if kind == "PIVOT" or node.get("ref_type") == "NATURAL":
+                every_column = True
+    if single & relations:
+        every_column = True
+    return True, None if every_column else words
+
+
+_PARQUET_NAMES: Dict[str, tuple] = {}
+
+
+def parquet_names(path: Any) -> List[str]:
+    """Column names of a parquet file, read again only when the file changed."""
+    import polars as pl
+
+    path = str(path)
+    stat = os.stat(path)
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    cached = _PARQUET_NAMES.get(path)
+    if cached is None or cached[0] != stamp:
+        cached = _PARQUET_NAMES[path] = (stamp, list(pl.read_parquet_schema(path)))
+    return cached[1]
+
+
+def parquet_source(path: Any, words: Optional[Iterable[str]] = None) -> str:
+    """FROM item over path: every column (words None), or only the columns named in words, in file order."""
+    scan = f"read_parquet({_sql_literal(path)})"
+    if words is None:
+        return scan
+    names = parquet_names(path)
+    if len({name.lower() for name in names}) != len(names):
+        return scan         # DuckDB renames such columns; let it
+    wanted = {word.lower() for word in words}
+    named = [name for name in names if name.lower() in wanted] or names[:1]     # COUNT(*) needs one
+    listed = ", ".join('"' + name.replace('"', '""') + '"' for name in named)
+    return f"(SELECT {listed} FROM {scan})"
+
+
+def run_kept_duckdb_sql(
+    sql: str,
+    setup: Callable[..., None],
+    allowed_paths: Sequence[str],
+    tables: Iterable[str],
+    limit: Optional[int] = None,
+) -> Any:
+    """run_duckdb_sql for parquet files, on the kept database of these files where the SQL allows it.
+
+    setup(con, create, words) makes the views named in tables: create is "CREATE VIEW" or
+    "CREATE TEMP VIEW", words goes to parquet_source. The answer is that of run_duckdb_sql.
+    """
+    import duckdb
+
+    assert_readonly_sql(sql)
+    kept, con = _kept_cursor(allowed_paths)
+    try:
+        try:
+            plain, words = _read_plan(con, sql, tables, kept.side_effects)
+            if plain:
+                with _time_limit(con):
+                    setup(con, "CREATE OR REPLACE TEMP VIEW", words)
+                    try:
+                        relation = con.sql(sql)         # binds, reads nothing
+                    except (duckdb.BinderException, duckdb.CatalogException):
+                        if words is None:
+                            raise
+                        # Again with every column, so that the message can suggest the right name.
+                        setup(con, "CREATE OR REPLACE TEMP VIEW", None)
+                        relation = con.sql(sql)
+                    return _rows(relation, limit)
+        finally:
+            con.close()
+    except (duckdb.FatalException, duckdb.InternalException):
+        _forget(kept)       # DuckDB refuses all further work on a database after such an error
+        raise
+    return run_duckdb_sql(
+        sql, lambda own: setup(own, "CREATE VIEW", None), allowed_paths=allowed_paths, limit=limit
+    )
 
 
 def truncate_frame(result: Any, limit: int) -> tuple[Any, bool]:

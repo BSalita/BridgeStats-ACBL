@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 import bridge_api_common as api_common
 import bridgestatslib as service
 
-API_BUILD_TAG = "2026-09-22-sql-errors"
+API_BUILD_TAG = "2026-12-23-kept-database"
 app = FastAPI(title="ACBL BridgeStats API", version="1.0.0")
 
 

@@ -11,6 +11,7 @@ import json
 import os
 import re
 import threading
+import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set
@@ -22,6 +23,9 @@ MAX_SQL_ROW_LIMIT = 2000
 DUCKDB_THREADS = 8
 SQL_MEMORY_LIMIT_ENV = "STATS_SQL_MEMORY_LIMIT"
 DEFAULT_SQL_MEMORY_LIMIT = "8GB"
+LARGE_SQL_MEMORY_LIMIT_ENV = "STATS_SQL_LARGE_MEMORY_LIMIT"
+DEFAULT_LARGE_SQL_MEMORY_LIMIT = "16GB"     # for one query at a time, see _run_large
+WIDE_RESULT_COLUMNS = 1000      # a wider result that must be sorted, joined or ranked goes there at once
 SQL_TIMEOUT_ENV = "STATS_SQL_TIMEOUT_S"
 DEFAULT_SQL_TIMEOUT_S = 240     # the clients give up after 300
 MAX_SQL_SPILL = "20GB"
@@ -137,26 +141,35 @@ def lock_down_duckdb(con: Any, allowed_paths: Sequence[str] = ()) -> None:
     con.execute("SET lock_configuration = true")
 
 
-def _connect() -> Any:
+def _connect(large: bool = False) -> Any:
     """A new in-memory database with the thread, memory and disk limits; not locked down yet."""
     import duckdb
 
-    con = duckdb.connect(config={"threads": DUCKDB_THREADS})
-    con.execute(f"SET memory_limit = {_sql_literal(os.environ.get(SQL_MEMORY_LIMIT_ENV) or DEFAULT_SQL_MEMORY_LIMIT)}")
+    if large:
+        threads, memory = 1, os.environ.get(LARGE_SQL_MEMORY_LIMIT_ENV) or DEFAULT_LARGE_SQL_MEMORY_LIMIT
+    else:
+        threads, memory = DUCKDB_THREADS, os.environ.get(SQL_MEMORY_LIMIT_ENV) or DEFAULT_SQL_MEMORY_LIMIT
+    con = duckdb.connect(config={"threads": threads})
+    con.execute(f"SET memory_limit = {_sql_literal(memory)}")
     con.execute(f"SET max_temp_directory_size = {_sql_literal(MAX_SQL_SPILL)}")
     return con
 
 
+def _time_left(started: float) -> float:
+    seconds = float(os.environ.get(SQL_TIMEOUT_ENV) or DEFAULT_SQL_TIMEOUT_S)
+    return max(0.0, started + seconds - time.monotonic())
+
+
 @contextlib.contextmanager
-def _time_limit(con: Any) -> Iterator[None]:
-    """Interrupt con once SQL_TIMEOUT_S have passed. Repeats: an interrupt between two steps is lost."""
+def _time_limit(con: Any, started: float) -> Iterator[None]:
+    """Interrupt con SQL_TIMEOUT_S after started. Repeats: an interrupt between two steps is lost."""
     import duckdb
 
     seconds = float(os.environ.get(SQL_TIMEOUT_ENV) or DEFAULT_SQL_TIMEOUT_S)
     done = threading.Event()
 
     def watch() -> None:
-        if done.wait(seconds):
+        if done.wait(_time_left(started)):
             return
         con.interrupt()
         while not done.wait(0.25):
@@ -187,15 +200,48 @@ def run_duckdb_sql(
     limit: Optional[int] = None,
 ) -> Any:
     """Run caller SQL after setup on a database of its own; it may read only allowed_paths."""
+    import duckdb
+
     assert_readonly_sql(sql)
-    con = _connect()
+    started = time.monotonic()
     try:
-        with _time_limit(con):
+        return _run_own(_connect(), sql, setup, allowed_paths, limit, started)
+    except duckdb.OutOfMemoryException:
+        pass
+    return _run_large(sql, setup, allowed_paths, limit, started)
+
+
+def _run_own(con: Any, sql: str, setup: Callable[[Any], None], allowed_paths: Sequence[str],
+             limit: Optional[int], started: float) -> Any:
+    try:
+        with _time_limit(con, started):
             setup(con)
             lock_down_duckdb(con, allowed_paths)
             return _rows(con.sql(sql), limit)
     finally:
         con.close()
+
+
+_LARGE_LOCK = threading.Lock()
+
+
+def _run_large(sql: str, setup: Callable[[Any], None], allowed_paths: Sequence[str],
+               limit: Optional[int], started: float) -> Any:
+    """For a query that ran out of memory or surely would: one thread, a larger limit, one such query at a time.
+
+    Every thread holds its own copy of all the columns it reads, so SELECT * with ORDER BY or a window
+    over about 7,000 columns needs several GB a thread. A first try and this one together get SQL_TIMEOUT_S.
+    """
+    import duckdb
+
+    if not _LARGE_LOCK.acquire(timeout=_time_left(started)):
+        raise ValueError("Another large query is still running; try again later, or name the columns you need")
+    try:
+        return _run_own(_connect(large=True), sql, setup, allowed_paths, limit, started)
+    except duckdb.OutOfMemoryException as exc:
+        raise ValueError("The query needs too much memory; read fewer rows, or name the columns you need") from exc
+    finally:
+        _LARGE_LOCK.release()
 
 
 # --- one kept database per set of files ---------------------------------------------------------------
@@ -278,8 +324,9 @@ def _tree_nodes(tree: Any) -> Iterator[Dict[str, Any]]:
             stack.extend(item)
 
 
-def _read_plan(con: Any, sql: str, tables: Iterable[str], side_effects: Iterable[str]) -> tuple[bool, Optional[Set[str]]]:
-    """(may use the kept database, the words of the SQL in lower case or None when it needs every column).
+def _read_plan(con: Any, sql: str, tables: Iterable[str], side_effects: Iterable[str]) -> tuple[bool, Optional[Set[str]], bool]:
+    """(may use the kept database, the words of the SQL in lower case or None when it needs every column,
+    whether it sorts, joins or ranks rows and so holds many of them in memory).
 
     From DuckDB's own parse tree. A column is read if its name appears anywhere in the tree, so the
     words can only be too many. Every column is needed for a star, COLUMNS(...), #1, NATURAL JOIN,
@@ -287,17 +334,18 @@ def _read_plan(con: Any, sql: str, tables: Iterable[str], side_effects: Iterable
     """
     tree = json.loads(con.execute("SELECT json_serialize_sql(?)", [sql]).fetchone()[0])
     if tree.get("error") or len(tree.get("statements") or []) != 1:
-        return False, None
+        return False, None, False
     nodes = list(_tree_nodes(tree["statements"]))
     known = {str(name).lower() for name in tables}
     known |= {str(n["key"]).lower() for n in nodes if "key" in n and "value" in n}      # WITH names
     relations: Set[str] = set(known)
     words: Set[str] = set()
     single: Set[str] = set()
-    every_column = False
+    every_column = holds_rows = False
     for node in nodes:
         kind = str(node.get("type") or "")
         cls = str(node.get("class") or "")
+        holds_rows |= cls == "WINDOW" or kind in ("JOIN", "ORDER_MODIFIER", "DISTINCT_MODIFIER")
         words.update(v.lower() for v in node.values() if isinstance(v, str))
         for value in node.values():
             if isinstance(value, list):
@@ -305,32 +353,32 @@ def _read_plan(con: Any, sql: str, tables: Iterable[str], side_effects: Iterable
         if cls:
             name = str(node.get("function_name") or "").lower()
             if name and (name in side_effects or node.get("schema") or node.get("catalog")):
-                return False, None
+                return False, None, False
             if cls in ("STAR", "POSITIONAL_REFERENCE"):
                 every_column = True
             if cls == "COLUMN_REF" and len(node.get("column_names") or []) == 1:
                 single.add(str(node["column_names"][0]).lower())
         elif kind.endswith("_NODE"):
             if kind not in _PLAIN_NODES:
-                return False, None
+                return False, None, False
         elif "query_location" in node:                                                  # a FROM item
             if kind not in _PLAIN_SOURCES:
-                return False, None
+                return False, None, False
             relations.add(str(node.get("alias") or "").lower())
             if kind == "BASE_TABLE" and (
                 str(node.get("table_name") or "").lower() not in known
                 or node.get("schema_name") or node.get("catalog_name")
             ):
-                return False, None
+                return False, None, False
             if kind == "TABLE_FUNCTION":
                 function = str((node.get("function") or {}).get("function_name") or "").lower()
                 if function not in _PLAIN_TABLE_FUNCTIONS:
-                    return False, None
+                    return False, None, False
             if kind == "PIVOT" or node.get("ref_type") == "NATURAL":
                 every_column = True
     if single & relations:
         every_column = True
-    return True, None if every_column else words
+    return True, None if every_column else words, holds_rows
 
 
 _PARQUET_NAMES: Dict[str, tuple] = {}
@@ -378,12 +426,17 @@ def run_kept_duckdb_sql(
     import duckdb
 
     assert_readonly_sql(sql)
+    started = time.monotonic()
+
+    def setup_own(own: Any) -> None:
+        setup(own, "CREATE VIEW", None)
+
     kept, con = _kept_cursor(allowed_paths)
     try:
         try:
-            plain, words = _read_plan(con, sql, tables, kept.side_effects)
+            plain, words, holds_rows = _read_plan(con, sql, tables, kept.side_effects)
             if plain:
-                with _time_limit(con):
+                with _time_limit(con, started):
                     setup(con, "CREATE OR REPLACE TEMP VIEW", words)
                     try:
                         relation = con.sql(sql)         # binds, reads nothing
@@ -393,15 +446,19 @@ def run_kept_duckdb_sql(
                         # Again with every column, so that the message can suggest the right name.
                         setup(con, "CREATE OR REPLACE TEMP VIEW", None)
                         relation = con.sql(sql)
-                    return _rows(relation, limit)
+                    if not (holds_rows and len(relation.columns) > WIDE_RESULT_COLUMNS):
+                        return _rows(relation, limit)
+                    relation = None
         finally:
             con.close()
     except (duckdb.FatalException, duckdb.InternalException):
         _forget(kept)       # DuckDB refuses all further work on a database after such an error
         raise
-    return run_duckdb_sql(
-        sql, lambda own: setup(own, "CREATE VIEW", None), allowed_paths=allowed_paths, limit=limit
-    )
+    except duckdb.OutOfMemoryException:
+        plain, relation = True, None        # let go of what it had read before the second try
+    if plain:
+        return _run_large(sql, setup_own, allowed_paths, limit, started)
+    return run_duckdb_sql(sql, setup_own, allowed_paths=allowed_paths, limit=limit)
 
 
 def truncate_frame(result: Any, limit: int) -> tuple[Any, bool]:

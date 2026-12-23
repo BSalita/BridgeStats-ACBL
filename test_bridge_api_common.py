@@ -55,7 +55,8 @@ class BridgeApiCommonTests(unittest.TestCase):
     def test_memory_and_time_limits(self) -> None:
         limit = "SELECT current_setting('memory_limit') AS m"
         self.assertEqual(api_common.run_duckdb_sql(limit, lambda con: None)["m"][0], "7.4 GiB")
-        with patch.dict(os.environ, {api_common.SQL_MEMORY_LIMIT_ENV: "50MB"}), self.assertRaises(duckdb.Error):
+        small = {api_common.SQL_MEMORY_LIMIT_ENV: "50MB", api_common.LARGE_SQL_MEMORY_LIMIT_ENV: "60MB"}
+        with patch.dict(os.environ, small), self.assertRaisesRegex(ValueError, "too much memory"):
             api_common.run_duckdb_sql("SELECT list(range) AS x FROM range(50000000)", lambda con: None)
         endless = "SELECT SUM(a.range * b.range) AS x FROM range(100000000) a, range(100000000) b"
         with patch.dict(os.environ, {api_common.SQL_TIMEOUT_ENV: "0.3"}):
@@ -261,7 +262,7 @@ class KeptDatabaseTests(unittest.TestCase):
                     "WITH d AS (DELETE FROM self RETURNING *) SELECT * FROM d", "PIVOT self ON k USING SUM(a)",
                     f"SELECT * FROM read_parquet('{self.own.as_posix()}')", "SELECT * FROM elsewhere", "SUMMARIZE self"):
             with self.subTest(sql=sql):
-                self.assertEqual(api_common._read_plan(con, sql, tables, kept.side_effects), (False, None))
+                self.assertEqual(api_common._read_plan(con, sql, tables, kept.side_effects), (False, None, False))
         con.close()
 
     def test_requests_do_not_see_each_other(self) -> None:
@@ -295,6 +296,49 @@ class KeptDatabaseTests(unittest.TestCase):
         with patch.dict(os.environ, {api_common.SQL_TIMEOUT_ENV: "0.5"}), self.assertRaises(ValueError):
             self.run_kept(cross)
         self.assertEqual(self.run_kept("SELECT COUNT(*) AS n FROM self")["n"][0], 8000)
+
+    def test_a_query_short_of_memory_runs_again_alone(self) -> None:
+        self.write(4000)
+        sql = "SELECT list(x.a ORDER BY x.a, y.a) AS l FROM self x JOIN self y ON y.a < 2000"
+        expected = self.run_own(sql)
+        connect, opened = api_common._connect, []
+
+        def spy(large=False):
+            opened.append(large)
+            return connect(large)
+
+        with patch.dict(os.environ, {api_common.SQL_MEMORY_LIMIT_ENV: "40MB"}), patch.object(api_common, "_connect", spy):
+            self.assertTrue(self.run_kept(sql).equals(expected))
+            self.assertEqual(opened, [False, True])     # the kept database, then a larger one
+            self.assertTrue(self.run_own(sql).equals(expected))
+            self.assertEqual(opened, [False, True, False, True])
+            self.assertEqual(self.run_kept("SELECT COUNT(*) AS n FROM self")["n"][0], 4000)
+            self.assertEqual(len(opened), 4)            # the kept database still answers
+
+    def test_a_very_wide_result_is_sorted_or_joined_alone(self) -> None:
+        with patch.object(api_common, "WIDE_RESULT_COLUMNS", 3), \
+                patch.object(api_common, "_run_large", side_effect=api_common._run_large) as large:
+            for sql, alone in (
+                ("SELECT * FROM self ORDER BY a", 1), ("SELECT *, row_number() OVER (ORDER BY a) AS n FROM self", 1),
+                ("SELECT x.* FROM self x JOIN boards y USING (a) ORDER BY a", 1), ("SELECT DISTINCT * FROM self ORDER BY ALL", 1),
+                ("SELECT * FROM self", 0), ("SELECT a, k FROM self ORDER BY a", 0),
+                ("WITH t AS (SELECT *, row_number() OVER (ORDER BY a) AS n FROM self) SELECT a, n FROM t ORDER BY a", 0),
+            ):
+                with self.subTest(sql=sql):
+                    large.reset_mock()
+                    self.assertTrue(self.run_kept(sql).equals(self.run_own(sql)))
+                    self.assertEqual(large.call_count, alone)
+
+    def test_large_queries_run_one_at_a_time_within_the_time_limit(self) -> None:
+        self.write(4000)
+        sql = "SELECT list(x.a ORDER BY x.a, y.a) AS l FROM self x JOIN self y ON y.a < 2000"
+        limits = {api_common.SQL_MEMORY_LIMIT_ENV: "40MB", api_common.SQL_TIMEOUT_ENV: "3"}
+        with patch.dict(os.environ, limits), api_common._LARGE_LOCK:
+            started = time.perf_counter()
+            with self.assertRaisesRegex(ValueError, "Another large query"):
+                self.run_kept(sql)
+            self.assertLess(time.perf_counter() - started, 6)
+        self.assertEqual(self.run_kept(sql).height, 1)
 
     def test_a_replaced_file_is_read_again(self) -> None:
         self.assertEqual(self.run_kept("SELECT COUNT(*) AS n FROM self")["n"][0], 4)
